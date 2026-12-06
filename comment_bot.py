@@ -148,38 +148,47 @@ def generate_reply(comment_text: str, video_title: str) -> str:
             f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
             f"?key={GEMINI_API_KEY}"
         )
-        try:
-            resp = requests.post(
-                url,
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=30,
-            )
-            if resp.status_code in (400, 404, 429):
-                print(f"Skipping {model_path} due to HTTP {resp.status_code}")
-                continue
-            resp.raise_for_status()
-            candidates = resp.json().get("candidates", [])
-            if not candidates:
-                continue
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts).strip()
-            if text:
-                return text[:450]
-        except requests.RequestException as e:
-            print(f"Error on {model_path}: {e}")
-            continue
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    url,
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=30,
+                )
+                if resp.status_code in (400, 404, 429):
+                    print(f"Skipping {model_path} due to HTTP {resp.status_code}")
+                    break
+                if resp.status_code == 503 and attempt == 0:
+                    print(f"503 on {model_path}, retrying in 2s...")
+                    time.sleep(2)
+                    continue
+                if resp.status_code == 503:
+                    print(f"Skipping {model_path} due to HTTP 503")
+                    break
+                resp.raise_for_status()
+                candidates = resp.json().get("candidates", [])
+                if not candidates:
+                    break
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if text:
+                    return text[:450]
+                break
+            except requests.RequestException as e:
+                print(f"Error on {model_path}: {e}")
+                break
 
     return "Thanks for watching bhai! 🔥"
 
 
 def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> None:
+    url = "https://www.googleapis.com/youtube/v3/comments?part=snippet"
     resp = requests.post(
-        "https://www.googleapis.com/youtube/v3/commentReplies/insert",
+        url,
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         },
-        params={"part": "snippet"},
         json={
             "snippet": {
                 "parentId": parent_comment_id,
@@ -188,6 +197,8 @@ def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> No
         },
         timeout=30,
     )
+    if not resp.ok:
+        print("Reply error:", resp.status_code, resp.text)
     resp.raise_for_status()
 
 
@@ -264,4 +275,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-        
+    
