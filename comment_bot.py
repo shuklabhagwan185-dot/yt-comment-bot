@@ -8,7 +8,8 @@ YT_REFRESH_TOKEN = os.environ["YT_REFRESH_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 MAX_REPLIES_PER_RUN = 10
-MAX_VIDEOS_TO_CHECK = 10
+MAX_VIDEOS_TO_CHECK = 30
+REQUEST_TIMEOUT = 12
 
 SKIP_KEYWORDS = (
     "-tts",
@@ -20,6 +21,8 @@ SKIP_KEYWORDS = (
     "computer-use",
     "transcribe",
     "deep-research",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 )
 
 
@@ -32,7 +35,7 @@ def get_yt_access_token() -> str:
             "refresh_token": YT_REFRESH_TOKEN,
             "grant_type": "refresh_token",
         },
-        timeout=30,
+        timeout=20,
     )
     resp.raise_for_status()
     return resp.json()["access_token"]
@@ -43,7 +46,7 @@ def yt_get(url: str, access_token: str, params: dict) -> dict:
         url,
         headers={"Authorization": f"Bearer {access_token}"},
         params=params,
-        timeout=30,
+        timeout=20,
     )
     resp.raise_for_status()
     return resp.json()
@@ -80,15 +83,15 @@ def get_recent_video_ids(access_token: str, channel_id: str) -> list[str]:
     ]
 
 
-def is_text_model(model_name: str) -> bool:
+def is_usable_model(model_name: str) -> bool:
     low = model_name.lower()
     return not any(k in low for k in SKIP_KEYWORDS)
 
 
 def get_available_gemini_models() -> list[str]:
     preferred = [
-        "models/gemini-2.5-flash",
-        "models/gemini-2.5-flash-lite",
+        "models/gemini-flash-latest",
+        "models/gemini-flash-lite-latest",
         "models/gemini-2.0-flash",
         "models/gemini-2.0-flash-lite",
         "models/gemini-1.5-flash",
@@ -96,14 +99,14 @@ def get_available_gemini_models() -> list[str]:
     try:
         resp = requests.get(
             f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
-            timeout=20,
+            timeout=15,
         )
         if resp.ok:
             supported = []
             for m in resp.json().get("models", []):
                 methods = m.get("supportedGenerationMethods", [])
                 name = m.get("name", "")
-                if "generateContent" in methods and name and is_text_model(name):
+                if "generateContent" in methods and name and is_usable_model(name):
                     supported.append(name)
             ordered = [p for p in preferred if p in supported]
             for s in supported:
@@ -120,13 +123,49 @@ def get_available_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS_CACHE: list[str] | None = None
+ACTIVE_MODEL: str | None = None
+
+
+def call_gemini(model_path: str, prompt: str) -> str | None:
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
+        f"?key={GEMINI_API_KEY}"
+    )
+    for attempt in range(2):
+        try:
+            resp = requests.post(
+                url,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if resp.status_code in (400, 404, 429):
+                return None
+            if resp.status_code == 503 and attempt == 0:
+                time.sleep(1)
+                continue
+            if resp.status_code == 503:
+                return None
+            resp.raise_for_status()
+            candidates = resp.json().get("candidates", [])
+            if not candidates:
+                return None
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text[:450]
+            return None
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            return None
+    return None
 
 
 def generate_reply(comment_text: str, video_title: str) -> str:
-    global GEMINI_MODELS_CACHE
+    global GEMINI_MODELS_CACHE, ACTIVE_MODEL
     if GEMINI_MODELS_CACHE is None:
         GEMINI_MODELS_CACHE = get_available_gemini_models()
-        print("Text Gemini models:", GEMINI_MODELS_CACHE)
 
     prompt = (
         "Tu YouTube Shorts channel ka creator hai. "
@@ -138,45 +177,23 @@ def generate_reply(comment_text: str, video_title: str) -> str:
         "Sirf reply text likh:"
     )
 
+    if ACTIVE_MODEL:
+        res = call_gemini(ACTIVE_MODEL, prompt)
+        if res:
+            return res
+        ACTIVE_MODEL = None
+
     for full_model_name in GEMINI_MODELS_CACHE:
         model_path = (
             full_model_name
             if full_model_name.startswith("models/")
             else f"models/{full_model_name}"
         )
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
-            f"?key={GEMINI_API_KEY}"
-        )
-        for attempt in range(2):
-            try:
-                resp = requests.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=30,
-                )
-                if resp.status_code in (400, 404, 429):
-                    print(f"Skipping {model_path} due to HTTP {resp.status_code}")
-                    break
-                if resp.status_code == 503 and attempt == 0:
-                    print(f"503 on {model_path}, retrying in 2s...")
-                    time.sleep(2)
-                    continue
-                if resp.status_code == 503:
-                    print(f"Skipping {model_path} due to HTTP 503")
-                    break
-                resp.raise_for_status()
-                candidates = resp.json().get("candidates", [])
-                if not candidates:
-                    break
-                parts = candidates[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts).strip()
-                if text:
-                    return text[:450]
-                break
-            except requests.RequestException as e:
-                print(f"Error on {model_path}: {e}")
-                break
+        res = call_gemini(model_path, prompt)
+        if res:
+            ACTIVE_MODEL = model_path
+            print(f"Using fast model: {ACTIVE_MODEL}")
+            return res
 
     return "Thanks for watching bhai! 🔥"
 
@@ -195,7 +212,7 @@ def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> No
                 "textOriginal": reply_text,
             }
         },
-        timeout=30,
+        timeout=20,
     )
     if not resp.ok:
         print("Reply error:", resp.status_code, resp.text)
@@ -268,7 +285,7 @@ def main() -> None:
             post_reply(access_token, comment_id, reply_text)
             replies_sent += 1
             print(f"Replied on {vid}: '{comment_text[:40]}' -> '{reply_text}'")
-            time.sleep(2)
+            time.sleep(1)
 
     print(f"Done. Total replies posted: {replies_sent}")
 
