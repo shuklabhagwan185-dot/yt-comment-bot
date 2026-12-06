@@ -68,7 +68,49 @@ def get_recent_video_ids(access_token: str, channel_id: str) -> list[str]:
     ]
 
 
+def get_available_gemini_models() -> list[str]:
+    preferred = [
+        "models/gemini-2.5-flash",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-2.0-flash",
+        "models/gemini-2.0-flash-lite",
+        "models/gemini-1.5-flash",
+    ]
+    try:
+        resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+            timeout=20,
+        )
+        if resp.ok:
+            supported = []
+            for m in resp.json().get("models", []):
+                methods = m.get("supportedGenerationMethods", [])
+                name = m.get("name", "")
+                if "generateContent" in methods and name:
+                    supported.append(name)
+            ordered = [p for p in preferred if p in supported]
+            for s in supported:
+                if s not in ordered and "flash" in s.lower():
+                    ordered.append(s)
+            for s in supported:
+                if s not in ordered:
+                    ordered.append(s)
+            if ordered:
+                return ordered
+    except requests.RequestException:
+        pass
+    return preferred
+
+
+GEMINI_MODELS_CACHE: list[str] | None = None
+
+
 def generate_reply(comment_text: str, video_title: str) -> str:
+    global GEMINI_MODELS_CACHE
+    if GEMINI_MODELS_CACHE is None:
+        GEMINI_MODELS_CACHE = get_available_gemini_models()
+        print("Available Gemini models:", GEMINI_MODELS_CACHE)
+
     prompt = (
         "Tu YouTube Shorts channel ka creator hai. "
         "Neeche diye gaye viewer ke comment ka ek short, natural, friendly Hinglish reply likh "
@@ -78,13 +120,12 @@ def generate_reply(comment_text: str, video_title: str) -> str:
         f"Comment: {comment_text}\n"
         "Sirf reply text likh:"
     )
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-    last_err = None
 
-    for model_name in models:
+    for full_model_name in GEMINI_MODELS_CACHE:
+        model_path = full_model_name if full_model_name.startswith("models/") else f"models/{full_model_name}"
         url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+            f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
+            f"?key={GEMINI_API_KEY}"
         )
         resp = requests.post(
             url,
@@ -92,7 +133,6 @@ def generate_reply(comment_text: str, video_title: str) -> str:
             timeout=30,
         )
         if resp.status_code == 404:
-            last_err = requests.HTTPError(f"404 for {model_name}", response=resp)
             continue
         resp.raise_for_status()
         candidates = resp.json().get("candidates", [])
@@ -102,8 +142,6 @@ def generate_reply(comment_text: str, video_title: str) -> str:
         text = "".join(p.get("text", "") for p in parts).strip()
         return text[:450] if text else "Thanks for watching bhai! 🔥"
 
-    if last_err:
-        raise last_err
     return "Thanks for watching bhai! 🔥"
 
 
