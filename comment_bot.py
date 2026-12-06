@@ -10,6 +10,18 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MAX_REPLIES_PER_RUN = 10
 MAX_VIDEOS_TO_CHECK = 10
 
+SKIP_KEYWORDS = (
+    "-tts",
+    "-image",
+    "imagen",
+    "veo",
+    "lyria",
+    "robotics",
+    "computer-use",
+    "transcribe",
+    "deep-research",
+)
+
 
 def get_yt_access_token() -> str:
     resp = requests.post(
@@ -68,6 +80,11 @@ def get_recent_video_ids(access_token: str, channel_id: str) -> list[str]:
     ]
 
 
+def is_text_model(model_name: str) -> bool:
+    low = model_name.lower()
+    return not any(k in low for k in SKIP_KEYWORDS)
+
+
 def get_available_gemini_models() -> list[str]:
     preferred = [
         "models/gemini-2.5-flash",
@@ -86,7 +103,7 @@ def get_available_gemini_models() -> list[str]:
             for m in resp.json().get("models", []):
                 methods = m.get("supportedGenerationMethods", [])
                 name = m.get("name", "")
-                if "generateContent" in methods and name:
+                if "generateContent" in methods and name and is_text_model(name):
                     supported.append(name)
             ordered = [p for p in preferred if p in supported]
             for s in supported:
@@ -109,7 +126,7 @@ def generate_reply(comment_text: str, video_title: str) -> str:
     global GEMINI_MODELS_CACHE
     if GEMINI_MODELS_CACHE is None:
         GEMINI_MODELS_CACHE = get_available_gemini_models()
-        print("Available Gemini models:", GEMINI_MODELS_CACHE)
+        print("Text Gemini models:", GEMINI_MODELS_CACHE)
 
     prompt = (
         "Tu YouTube Shorts channel ka creator hai. "
@@ -122,25 +139,35 @@ def generate_reply(comment_text: str, video_title: str) -> str:
     )
 
     for full_model_name in GEMINI_MODELS_CACHE:
-        model_path = full_model_name if full_model_name.startswith("models/") else f"models/{full_model_name}"
+        model_path = (
+            full_model_name
+            if full_model_name.startswith("models/")
+            else f"models/{full_model_name}"
+        )
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
             f"?key={GEMINI_API_KEY}"
         )
-        resp = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=30,
-        )
-        if resp.status_code == 404:
+        try:
+            resp = requests.post(
+                url,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=30,
+            )
+            if resp.status_code in (400, 404, 429):
+                print(f"Skipping {model_path} due to HTTP {resp.status_code}")
+                continue
+            resp.raise_for_status()
+            candidates = resp.json().get("candidates", [])
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text[:450]
+        except requests.RequestException as e:
+            print(f"Error on {model_path}: {e}")
             continue
-        resp.raise_for_status()
-        candidates = resp.json().get("candidates", [])
-        if not candidates:
-            return "Thanks for watching bhai! 🔥"
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts).strip()
-        return text[:450] if text else "Thanks for watching bhai! 🔥"
 
     return "Thanks for watching bhai! 🔥"
 
@@ -237,4 +264,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
+        
