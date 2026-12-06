@@ -78,22 +78,33 @@ def generate_reply(comment_text: str, video_title: str) -> str:
         f"Comment: {comment_text}\n"
         "Sirf reply text likh:"
     )
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    )
-    resp = requests.post(
-        url,
-        json={"contents": [{"parts": [{"text": prompt}]}]},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    candidates = resp.json().get("candidates", [])
-    if not candidates:
-        return "Thanks for watching bhai! 🔥"
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "".join(p.get("text", "") for p in parts).strip()
-    return text[:450] if text else "Thanks for watching bhai! 🔥"
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    last_err = None
+
+    for model_name in models:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        resp = requests.post(
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        if resp.status_code == 404:
+            last_err = requests.HTTPError(f"404 for {model_name}", response=resp)
+            continue
+        resp.raise_for_status()
+        candidates = resp.json().get("candidates", [])
+        if not candidates:
+            return "Thanks for watching bhai! 🔥"
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts).strip()
+        return text[:450] if text else "Thanks for watching bhai! 🔥"
+
+    if last_err:
+        raise last_err
+    return "Thanks for watching bhai! 🔥"
 
 
 def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> None:
@@ -188,4 +199,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-  
+    
