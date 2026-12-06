@@ -2,12 +2,17 @@ name: YouTube Comment Bot
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: yt-comment-bot
+  cancel-in-progress: false
 
 jobs:
   reply-comments:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -27,4 +32,3 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python comment_bot.py
-        
