@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import requests
 
@@ -7,8 +8,14 @@ YT_CLIENT_SECRET = os.environ["YT_CLIENT_SECRET"]
 YT_REFRESH_TOKEN = os.environ["YT_REFRESH_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-MAX_REPLIES_PER_RUN = 10
-MAX_VIDEOS_TO_CHECK = 30
+# ---- Quota safety ----
+# YouTube daily quota = 10,000 units. comments.insert = 50 units.
+# Worst case per day (48 runs): 48 * 3 * 50 = 7,200 units for replies
+# + 48 * ~17 units for reading = ~816  => ~8,000 total, under 10,000.
+MAX_REPLIES_PER_RUN = 3
+MAX_VIDEOS_TO_CHECK = 15
+COMMENTS_PER_VIDEO = 30
+MAX_FAILED_POSTS = 2
 REQUEST_TIMEOUT = 12
 
 SKIP_KEYWORDS = (
@@ -24,6 +31,17 @@ SKIP_KEYWORDS = (
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 )
+
+
+class QuotaExceeded(Exception):
+    pass
+
+
+def check_quota(resp: requests.Response) -> None:
+    if resp.status_code == 403 and (
+        "quotaExceeded" in resp.text or "dailyLimitExceeded" in resp.text
+    ):
+        raise QuotaExceeded(resp.text)
 
 
 def get_yt_access_token() -> str:
@@ -48,39 +66,45 @@ def yt_get(url: str, access_token: str, params: dict) -> dict:
         params=params,
         timeout=20,
     )
+    check_quota(resp)
     resp.raise_for_status()
     return resp.json()
 
 
-def get_my_channel_id(access_token: str) -> str:
+def get_channel_info(access_token: str) -> tuple[str, str]:
+    """1 unit. Returns (channel_id, uploads_playlist_id)."""
     data = yt_get(
         "https://www.googleapis.com/youtube/v3/channels",
         access_token,
-        {"part": "id", "mine": "true"},
+        {"part": "id,contentDetails", "mine": "true"},
     )
     items = data.get("items", [])
     if not items:
         raise RuntimeError("Is Google account par koi YouTube channel nahi mila.")
-    return items[0]["id"]
+    channel_id = items[0]["id"]
+    uploads = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    return channel_id, uploads
 
 
-def get_recent_video_ids(access_token: str, channel_id: str) -> list[str]:
+def get_recent_videos(access_token: str, uploads_playlist: str) -> list[tuple[str, str]]:
+    """1 unit (search.list would cost 100). Returns [(video_id, title)]."""
     data = yt_get(
-        "https://www.googleapis.com/youtube/v3/search",
+        "https://www.googleapis.com/youtube/v3/playlistItems",
         access_token,
         {
-            "part": "id",
-            "channelId": channel_id,
-            "type": "video",
-            "order": "date",
+            "part": "snippet",
+            "playlistId": uploads_playlist,
             "maxResults": MAX_VIDEOS_TO_CHECK,
         },
     )
-    return [
-        item["id"]["videoId"]
-        for item in data.get("items", [])
-        if item.get("id", {}).get("videoId")
-    ]
+    videos = []
+    for item in data.get("items", []):
+        sn = item.get("snippet", {})
+        vid = sn.get("resourceId", {}).get("videoId")
+        title = sn.get("title", "YouTube Short")
+        if vid and title not in ("Private video", "Deleted video"):
+            videos.append((vid, title))
+    return videos
 
 
 def is_usable_model(model_name: str) -> bool:
@@ -198,10 +222,10 @@ def generate_reply(comment_text: str, video_title: str) -> str:
     return "Thanks for watching bhai! 🔥"
 
 
-def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> None:
-    url = "https://www.googleapis.com/youtube/v3/comments?part=snippet"
+def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> bool:
+    """50 units. Returns True on success, False on a normal failure."""
     resp = requests.post(
-        url,
+        "https://www.googleapis.com/youtube/v3/comments?part=snippet",
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
@@ -214,29 +238,26 @@ def post_reply(access_token: str, parent_comment_id: str, reply_text: str) -> No
         },
         timeout=20,
     )
+    check_quota(resp)
     if not resp.ok:
         print("Reply error:", resp.status_code, resp.text)
-    resp.raise_for_status()
+        return False
+    return True
 
 
-def main() -> None:
+def run() -> None:
     access_token = get_yt_access_token()
-    channel_id = get_my_channel_id(access_token)
-    video_ids = get_recent_video_ids(access_token, channel_id)
-    print(f"Channel ID: {channel_id} | Videos checked: {len(video_ids)}")
+    channel_id, uploads_playlist = get_channel_info(access_token)
+    videos = get_recent_videos(access_token, uploads_playlist)
+    print(f"Channel ID: {channel_id} | Videos checked: {len(videos)}")
 
+    attempts = 0
     replies_sent = 0
-    for vid in video_ids:
-        if replies_sent >= MAX_REPLIES_PER_RUN:
-            break
+    failures = 0
 
-        vid_info = yt_get(
-            "https://www.googleapis.com/youtube/v3/videos",
-            access_token,
-            {"part": "snippet", "id": vid},
-        )
-        v_items = vid_info.get("items", [])
-        video_title = v_items[0]["snippet"]["title"] if v_items else "YouTube Short"
+    for vid, video_title in videos:
+        if attempts >= MAX_REPLIES_PER_RUN or failures >= MAX_FAILED_POSTS:
+            break
 
         try:
             threads = yt_get(
@@ -245,51 +266,66 @@ def main() -> None:
                 {
                     "part": "snippet,replies",
                     "videoId": vid,
-                    "maxResults": 30,
+                    "maxResults": COMMENTS_PER_VIDEO,
                     "textFormat": "plainText",
                 },
             )
         except requests.HTTPError as e:
-            if e.response is not None and e.response.status_code == 403:
-                print(f"Comments disabled on video {vid}, skipping.")
+            code = e.response.status_code if e.response is not None else None
+            body = e.response.text if e.response is not None else ""
+            if code == 404 or (code == 403 and "commentsDisabled" in body):
+                print(f"Comments unavailable on video {vid}, skipping.")
                 continue
             raise
 
         for thread in threads.get("items", []):
-            if replies_sent >= MAX_REPLIES_PER_RUN:
+            if attempts >= MAX_REPLIES_PER_RUN or failures >= MAX_FAILED_POSTS:
                 break
 
-            top_snippet = thread["snippet"]["topLevelComment"]["snippet"]
-            author_channel_id = (
-                top_snippet.get("authorChannelId", {}).get("value", "")
-            )
+            top = thread["snippet"]["topLevelComment"]
+            top_snippet = top["snippet"]
+            author_channel_id = top_snippet.get("authorChannelId", {}).get("value", "")
             if author_channel_id == channel_id:
                 continue
 
-            already_replied = False
-            for r in thread.get("replies", {}).get("comments", []):
-                r_auth = r["snippet"].get("authorChannelId", {}).get("value", "")
-                if r_auth == channel_id:
-                    already_replied = True
-                    break
+            replies = thread.get("replies", {}).get("comments", [])
+            total_replies = thread["snippet"].get("totalReplyCount", 0)
 
+            already_replied = any(
+                r["snippet"].get("authorChannelId", {}).get("value", "") == channel_id
+                for r in replies
+            )
             if already_replied:
                 continue
 
-            comment_id = thread["snippet"]["topLevelComment"]["id"]
+            # Thread mein saare replies load nahi hue, toh pakka nahi pata
+            # ki hum reply kar chuke hain ya nahi. Double reply se bachne ke liye skip.
+            if total_replies > len(replies):
+                continue
+
             comment_text = top_snippet.get("textDisplay", "").strip()
             if not comment_text:
                 continue
 
             reply_text = generate_reply(comment_text, video_title)
-            post_reply(access_token, comment_id, reply_text)
-            replies_sent += 1
-            print(f"Replied on {vid}: '{comment_text[:40]}' -> '{reply_text}'")
+            attempts += 1
+            if post_reply(access_token, top["id"], reply_text):
+                replies_sent += 1
+                print(f"Replied on {vid}: '{comment_text[:40]}' -> '{reply_text}'")
+            else:
+                failures += 1
             time.sleep(1)
 
-    print(f"Done. Total replies posted: {replies_sent}")
+    print(f"Done. Replies posted: {replies_sent} | Failed: {failures}")
+
+
+def main() -> None:
+    try:
+        run()
+    except QuotaExceeded:
+        print("YouTube daily quota khatam. Agle reset tak bot ruk gaya, koi dikkat nahi.")
+        sys.exit(0)
 
 
 if __name__ == "__main__":
     main()
-    
