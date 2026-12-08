@@ -87,12 +87,12 @@ def get_channel_info(access_token: str) -> tuple[str, str]:
 
 
 def get_recent_videos(access_token: str, uploads_playlist: str) -> list[tuple[str, str]]:
-    """1 unit (search.list would cost 100). Returns [(video_id, title)]."""
+    """1 unit. Sabse naya video pehle, phir purane."""
     data = yt_get(
         "https://www.googleapis.com/youtube/v3/playlistItems",
         access_token,
         {
-            "part": "snippet",
+            "part": "snippet,contentDetails",
             "playlistId": uploads_playlist,
             "maxResults": MAX_VIDEOS_TO_CHECK,
         },
@@ -102,9 +102,11 @@ def get_recent_videos(access_token: str, uploads_playlist: str) -> list[tuple[st
         sn = item.get("snippet", {})
         vid = sn.get("resourceId", {}).get("videoId")
         title = sn.get("title", "YouTube Short")
+        published = item.get("contentDetails", {}).get("videoPublishedAt", "")
         if vid and title not in ("Private video", "Deleted video"):
-            videos.append((vid, title))
-    return videos
+            videos.append((vid, title, published))
+    videos.sort(key=lambda v: v[2], reverse=True)
+    return [(v[0], v[1]) for v in videos]
 
 
 def is_usable_model(model_name: str) -> bool:
@@ -255,6 +257,7 @@ def run() -> None:
     replies_sent = 0
     failures = 0
 
+    # videos list already newest video -> oldest video order mein hai
     for vid, video_title in videos:
         if attempts >= MAX_REPLIES_PER_RUN or failures >= MAX_FAILED_POSTS:
             break
