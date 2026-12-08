@@ -276,10 +276,10 @@ def run() -> None:
         except requests.HTTPError as e:
             code = e.response.status_code if e.response is not None else None
             body = e.response.text if e.response is not None else ""
-            if code == 404 or (code == 403 and "commentsDisabled" in body):
-                print(f"Comments unavailable on video {vid}, skipping.")
-                continue
-            raise
+            if code == 401:
+                raise
+            print(f"Video {vid} skip (HTTP {code}): {body[:300]}")
+            continue
 
         for thread in threads.get("items", []):
             if attempts >= MAX_REPLIES_PER_RUN or failures >= MAX_FAILED_POSTS:
@@ -322,13 +322,4 @@ def run() -> None:
     print(f"Done. Replies posted: {replies_sent} | Failed: {failures}")
 
 
-def main() -> None:
-    try:
-        run()
-    except QuotaExceeded:
-        print("YouTube daily quota khatam. Agle reset tak bot ruk gaya, koi dikkat nahi.")
-        sys.exit(0)
-
-
-if __name__ == "__main__":
-    main()
+def main()
