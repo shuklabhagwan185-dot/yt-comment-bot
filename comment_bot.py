@@ -322,4 +322,13 @@ def run() -> None:
     print(f"Done. Replies posted: {replies_sent} | Failed: {failures}")
 
 
-def main()
+def main() -> None:
+    try:
+        run()
+    except QuotaExceeded:
+        print("YouTube daily quota khatam. Agle reset tak bot ruk gaya, koi dikkat nahi.")
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
