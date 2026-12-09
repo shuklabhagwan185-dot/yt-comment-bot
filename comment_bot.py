@@ -11,10 +11,10 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 # ---- Quota safety ----
 # YouTube daily quota = 10,000 units. comments.insert = 50 units.
 # Worst case per day (48 runs): 48 * 3 * 50 = 7,200 units for replies
-# + 48 * ~17 units for reading = ~816  => ~8,000 total, under 10,000.
+# + 48 * ~32 units for reading = ~1,536  => ~8,700 total, under 10,000.
 MAX_REPLIES_PER_RUN = 3
-MAX_VIDEOS_TO_CHECK = 15
-COMMENTS_PER_VIDEO = 30
+MAX_VIDEOS_TO_CHECK = 30
+COMMENTS_PER_VIDEO = 100
 MAX_FAILED_POSTS = 2
 REQUEST_TIMEOUT = 12
 
